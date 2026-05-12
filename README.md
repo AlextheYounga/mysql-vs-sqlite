@@ -79,6 +79,14 @@ A key feature of this repo is the **SQLite Write Coordinator**, which replaces d
 ```
 </details>
 
+### Head-to-Head: MySQL vs. SQLite (After Queue)
+
+| Phase | SQLite | MySQL | Relative Performance |
+| :--- | :--- | :--- | :--- |
+| **Insert** | 10,300 ops/s | 13,794 ops/s | **MySQL is 1.34x faster** |
+| **Point-read**| 96,595 ops/s | 61,221 ops/s | **SQLite is 1.58x faster** |
+| **Update** | 11,324 ops/s | 23,841 ops/s | **MySQL is 2.11x faster** |
+
 ---
 
 ## 📝 Benchmark Details
