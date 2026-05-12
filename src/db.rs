@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ::turso::Connection;
+use ::turso::Database;
 use anyhow::Result;
 use sqlx::{MySql, Pool, Sqlite};
 
@@ -10,7 +10,7 @@ use crate::{mysql, sqlite, turso};
 pub enum DbEngine {
     MySql(Pool<MySql>),
     Sqlite(Pool<Sqlite>),
-    Turso(Connection),
+    Turso(Database),
 }
 
 #[derive(Clone)]

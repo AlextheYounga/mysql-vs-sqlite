@@ -1,4 +1,5 @@
 use std::cmp;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,6 +41,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let config = build_bench_config(&args);
 
+    reset_local_db_files(&args.sqlite_path, &args.turso_path).await?;
+
     println!("== Benchmark Parameters ==");
     println!("seed_rows: {}", config.seed_rows);
     println!("operations: {}", config.operations);
@@ -71,6 +74,21 @@ async fn main() -> Result<()> {
     print_results(&mysql_results);
     print_results(&turso_results);
 
+    Ok(())
+}
+
+async fn reset_local_db_files(sqlite_path: &str, turso_path: &str) -> Result<()> {
+    remove_if_exists(sqlite_path).await?;
+    remove_if_exists(turso_path).await?;
+    Ok(())
+}
+
+async fn remove_if_exists(path: &str) -> Result<()> {
+    if !Path::new(path).exists() {
+        return Ok(());
+    }
+
+    tokio::fs::remove_file(path).await.with_context(|| format!("failed to remove database file at {path}"))?;
     Ok(())
 }
 
