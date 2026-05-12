@@ -1,6 +1,6 @@
 # MySQL vs SQLite Benchmarking (Rust/sqlx)
 
-This repository benchmarks **MySQL 8** against **SQLite (WAL mode)** using `sqlx` under high concurrency. It explores how architectural choices—like application-level write coordination—affect performance in contention-heavy workloads.
+This repository benchmarks **MySQL 8** against **SQLite (WAL mode)** using `sqlx` under high concurrency. The main question is simple: what happens if we put a simple queue in front of SQLite writes instead of letting many tasks fight over the database at once?
 
 ## 🚀 Quick Start
 
@@ -29,19 +29,25 @@ Both databases are tuned for high-throughput benchmarking. **Warning:** These se
 
 | Database | Optimizations |
 | :--- | :--- |
-| **SQLite** | WAL Mode, `synchronous = NORMAL`, Large MMAP/Cache Pragma, **Write Coordination Queue** |
+| **SQLite** | WAL Mode, `synchronous = NORMAL`, Large MMAP/Cache Pragma, **Queue in front of writes** |
 | **MySQL** | Large InnoDB Buffer Pool, `innodb_flush_log_at_trx_commit = 2`, `sync_binlog = 0` |
 
 ---
 
-## 📊 Performance Insights: The SQLite Write Queue
+## 📊 Performance Insights: Putting a Queue in Front of SQLite
 
-A key feature of this repo is the **SQLite Write Coordinator**, which replaces direct multi-connection write contention with a single-writer micro-batching queue.
+The main change in this repo is straightforward: instead of letting many concurrent tasks write to SQLite directly, we put a queue in front of SQLite and let one writer handle those requests in batches.
+
+In plain English, this means:
+
+- many tasks can still submit work at the same time
+- SQLite itself sees a more orderly stream of writes
+- less time is wasted on write lock contention
 
 ### Key Takeaways
 - **Throughput Boost**: SQLite write throughput increased by up to **72%**.
 - **Tail Latency**: p95 write latency dropped by **44%**, smoothing out contention spikes.
-- **Latency Trade-off**: p50 latency increased as writes wait for batching windows.
+- **Latency Trade-off**: p50 latency increased because writes now spend a little time waiting in the queue.
 - **Read Stability**: Read performance remained stable, as the queue only targets writes.
 
 ### Before vs. After Queue (128 Concurrency)
@@ -53,7 +59,7 @@ A key feature of this repo is the **SQLite Write Coordinator**, which replaces d
 | **Update** | **+19.8%** | +3913.6% | +6.5% |
 | **Point-read**| -2.6% | +0.9% | +4.1% |
 
-#### Comparison Tables
+#### Raw benchmark output
 
 <details>
 <summary><b>View Raw Benchmark Data</b></summary>
@@ -92,9 +98,9 @@ A key feature of this repo is the **SQLite Write Coordinator**, which replaces d
 ## 📝 Benchmark Details
 
 ### Phases
-- **`insert`**: Write-heavy workload growing the table size.
-- **`point-read`**: High-concurrency single-key lookups.
-- **`update`**: Concurrent in-place counter increments.
+- **`insert`**: lots of new rows being written.
+- **`point-read`**: many single-row lookups by key.
+- **`update`**: many updates to existing rows.
 
 ### Fairness Guidelines
 - Run on a quiet machine with minimal background load.
