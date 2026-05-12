@@ -50,8 +50,9 @@ pub async fn setup_sqlite(path: &str, concurrency: usize) -> Result<DbEngine> {
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(30));
 
+    let max_connections = max_connections_for_sqlite(concurrency)?;
     let pool = SqlitePoolOptions::new()
-        .max_connections((concurrency + 4) as u32)
+        .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(30))
         .connect_with(connect_options)
         .await
@@ -71,6 +72,12 @@ pub async fn setup_sqlite(path: &str, concurrency: usize) -> Result<DbEngine> {
         .context("failed to apply sqlite cache_size pragma")?;
 
     Ok(DbEngine::Sqlite(pool))
+}
+
+fn max_connections_for_sqlite(concurrency: usize) -> Result<u32> {
+    // sqlx expects u32; convert explicitly so extremely large CLI values
+    // fail fast with context instead of silently truncating.
+    u32::try_from(concurrency + 4).context("sqlite max_connections overflow")
 }
 
 pub async fn prepare_schema(pool: &Pool<Sqlite>) -> Result<()> {

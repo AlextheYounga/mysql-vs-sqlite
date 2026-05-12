@@ -8,15 +8,22 @@ use crate::db::{DbEngine, Param};
 
 pub async fn setup_mysql(url: &str, concurrency: usize) -> Result<DbEngine> {
     let connect_options: MySqlConnectOptions = url.parse().with_context(|| format!("invalid mysql url: {url}"))?;
+    let max_connections = max_connections_for_mysql(concurrency)?;
 
     let pool = MySqlPoolOptions::new()
-        .max_connections((concurrency + 16) as u32)
+        .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(30))
         .connect_with(connect_options)
         .await
         .with_context(|| format!("failed to connect mysql at {url}"))?;
 
     Ok(DbEngine::MySql(pool))
+}
+
+fn max_connections_for_mysql(concurrency: usize) -> Result<u32> {
+    // sqlx expects u32; convert explicitly so extremely large CLI values
+    // fail fast with context instead of silently truncating.
+    u32::try_from(concurrency + 16).context("mysql max_connections overflow")
 }
 
 pub async fn prepare_schema(pool: &Pool<MySql>) -> Result<()> {

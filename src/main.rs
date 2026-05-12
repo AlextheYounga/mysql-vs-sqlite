@@ -5,6 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures::future::join_all;
+use std::future::Future;
 use tokio::sync::Mutex;
 
 mod db;
@@ -127,109 +128,93 @@ async fn seed_data(engine: &DbEngine, config: BenchConfig) -> Result<()> {
 }
 
 async fn run_suite(db_name: &'static str, engine: &DbEngine, config: BenchConfig) -> Result<Vec<BenchResult>> {
-    let mut out = Vec::new();
+    let mut results = Vec::new();
     let sqlite_insert_coordinator = match engine {
         DbEngine::Sqlite(pool) => Some(SqliteInsertCoordinator::new(pool.clone(), config.operations).await?),
         DbEngine::MySql(_) => None,
     };
 
-    out.push(
-        run_phase(
-            PhaseConfig {
-                db_name,
-                phase_name: "insert",
-                operation_count: config.operations,
-                worker_count: config.concurrency,
-            },
-            {
-                let db = engine.clone();
-                let payload = "i".repeat(config.payload_bytes);
-                let sqlite_insert_coordinator = sqlite_insert_coordinator.clone();
-                move |idx| {
-                    let db = db.clone();
-                    let payload = payload.clone();
-                    let sqlite_insert_coordinator = sqlite_insert_coordinator.clone();
-                    async move {
-                        let stable_key = config.seed_rows + idx;
-                        let key_i64 = to_i64_key(stable_key, "insert")?;
-                        if let (DbEngine::Sqlite(_), Some(coordinator)) = (&db, sqlite_insert_coordinator) {
-                            return coordinator.insert(key_i64, payload).await;
-                        }
+    results.push(run_insert_phase(db_name, engine, config, sqlite_insert_coordinator.clone()).await?);
+    results.push(run_point_read_phase(db_name, engine, config).await?);
+    results.push(run_update_phase(db_name, engine, config, sqlite_insert_coordinator).await?);
+    Ok(results)
+}
 
-                        let params = [Param::I64(key_i64), Param::Str(payload)];
-                        db.execute_uniform(
-                            "INSERT INTO benchmark_items (stable_key, payload, counter) VALUES (?, ?, 0)",
-                            &params,
-                        )
-                        .await
-                    }
+async fn run_insert_phase(
+    db_name: &'static str,
+    engine: &DbEngine,
+    config: BenchConfig,
+    sqlite_insert_coordinator: Option<SqliteInsertCoordinator>,
+) -> Result<BenchResult> {
+    run_phase(PhaseConfig::new(db_name, "insert", config), {
+        let db = engine.clone();
+        let payload = "i".repeat(config.payload_bytes);
+        move |idx| {
+            let db = db.clone();
+            let payload = payload.clone();
+            let sqlite_insert_coordinator = sqlite_insert_coordinator.clone();
+            async move {
+                let stable_key = config.seed_rows + idx;
+                let key_i64 = to_i64_key(stable_key, "insert")?;
+                if let (DbEngine::Sqlite(_), Some(coordinator)) = (&db, sqlite_insert_coordinator) {
+                    return coordinator.insert(key_i64, payload).await;
                 }
-            },
-        )
-        .await?,
-    );
 
-    out.push(
-        run_phase(
-            PhaseConfig {
-                db_name,
-                phase_name: "point-read",
-                operation_count: config.operations,
-                worker_count: config.concurrency,
-            },
-            {
-                let db = engine.clone();
-                move |idx| {
-                    let db = db.clone();
-                    async move {
-                        let modulus = cmp::max(config.seed_rows + config.operations, 1);
-                        let stable_key = idx % modulus;
-                        let key_i64 = to_i64_key(stable_key, "read")?;
-                        db.fetch_counter(key_i64).await?;
-                        Ok(())
-                    }
+                let params = [Param::I64(key_i64), Param::Str(payload)];
+                db.execute_uniform(
+                    "INSERT INTO benchmark_items (stable_key, payload, counter) VALUES (?, ?, 0)",
+                    &params,
+                )
+                .await
+            }
+        }
+    })
+    .await
+}
+
+async fn run_point_read_phase(db_name: &'static str, engine: &DbEngine, config: BenchConfig) -> Result<BenchResult> {
+    run_phase(PhaseConfig::new(db_name, "point-read", config), {
+        let db = engine.clone();
+        move |idx| {
+            let db = db.clone();
+            async move {
+                let modulus = cmp::max(config.seed_rows + config.operations, 1);
+                let stable_key = idx % modulus;
+                let key_i64 = to_i64_key(stable_key, "read")?;
+                db.fetch_counter(key_i64).await?;
+                Ok(())
+            }
+        }
+    })
+    .await
+}
+
+async fn run_update_phase(
+    db_name: &'static str,
+    engine: &DbEngine,
+    config: BenchConfig,
+    sqlite_insert_coordinator: Option<SqliteInsertCoordinator>,
+) -> Result<BenchResult> {
+    run_phase(PhaseConfig::new(db_name, "update", config), {
+        let db = engine.clone();
+        move |idx| {
+            let db = db.clone();
+            let sqlite_insert_coordinator = sqlite_insert_coordinator.clone();
+            async move {
+                let modulus = cmp::max(config.seed_rows + config.operations, 1);
+                let stable_key = idx % modulus;
+                let key_i64 = to_i64_key(stable_key, "update")?;
+                if let (DbEngine::Sqlite(_), Some(coordinator)) = (&db, sqlite_insert_coordinator) {
+                    return coordinator.update(key_i64).await;
                 }
-            },
-        )
-        .await?,
-    );
 
-    out.push(
-        run_phase(
-            PhaseConfig {
-                db_name,
-                phase_name: "update",
-                operation_count: config.operations,
-                worker_count: config.concurrency,
-            },
-            {
-                let db = engine.clone();
-                let sqlite_insert_coordinator = sqlite_insert_coordinator.clone();
-                move |idx| {
-                    let db = db.clone();
-                    let sqlite_insert_coordinator = sqlite_insert_coordinator.clone();
-                    async move {
-                        let modulus = cmp::max(config.seed_rows + config.operations, 1);
-                        let stable_key = idx % modulus;
-                        let key_i64 = to_i64_key(stable_key, "update")?;
-                        if let (DbEngine::Sqlite(_), Some(coordinator)) = (&db, sqlite_insert_coordinator) {
-                            return coordinator.update(key_i64).await;
-                        }
-
-                        let params = [Param::I64(key_i64)];
-                        db.execute_uniform(
-                            "UPDATE benchmark_items SET counter = counter + 1 WHERE stable_key = ?",
-                            &params,
-                        )
-                        .await
-                    }
-                }
-            },
-        )
-        .await?,
-    );
-
-    Ok(out)
+                let params = [Param::I64(key_i64)];
+                db.execute_uniform("UPDATE benchmark_items SET counter = counter + 1 WHERE stable_key = ?", &params)
+                    .await
+            }
+        }
+    })
+    .await
 }
 
 struct PhaseConfig {
@@ -239,10 +224,16 @@ struct PhaseConfig {
     worker_count: usize,
 }
 
+impl PhaseConfig {
+    fn new(db_name: &'static str, phase_name: &'static str, config: BenchConfig) -> Self {
+        Self { db_name, phase_name, operation_count: config.operations, worker_count: config.concurrency }
+    }
+}
+
 async fn run_phase<F, Fut>(config: PhaseConfig, operation_fn: F) -> Result<BenchResult>
 where
     F: Fn(usize) -> Fut + Send + Sync + 'static,
-    Fut: core::future::Future<Output = Result<()>> + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
 {
     let op = Arc::new(operation_fn);
     let latencies_us = Arc::new(Mutex::new(Vec::<u64>::with_capacity(config.operation_count)));
@@ -284,11 +275,11 @@ where
     let mut latencies = latencies_us.lock().await;
     latencies.sort_unstable();
 
-    let p50 = percentile_ms(&latencies, 50.0);
-    let p95 = percentile_ms(&latencies, 95.0);
+    let p50 = percentile_ms(&latencies, 50);
+    let p95 = percentile_ms(&latencies, 95);
 
     let seconds = elapsed.as_secs_f64();
-    let throughput = if seconds > 0.0 { config.operation_count as f64 / seconds } else { 0.0 };
+    let throughput = if seconds > 0.0 { usize_to_f64(config.operation_count) / seconds } else { 0.0 };
 
     Ok(BenchResult {
         db: config.db_name,
@@ -301,15 +292,36 @@ where
     })
 }
 
-fn percentile_ms(sorted_latencies_us: &[u64], p: f64) -> f64 {
+fn percentile_ms(sorted_latencies_us: &[u64], percentile: u8) -> f64 {
     if sorted_latencies_us.is_empty() {
         return 0.0;
     }
+
     let last = sorted_latencies_us.len() - 1;
-    let rank = ((p / 100.0) * last as f64).round() as usize;
-    sorted_latencies_us[cmp::min(rank, last)] as f64 / 1000.0
+    // Integer rank formula with +50 for nearest-integer rounding.
+    // Avoids float->int casts and keeps clippy's checked-conversion rules happy.
+    let rank = (last * usize::from(percentile) + 50) / 100;
+    u64_to_f64(sorted_latencies_us[cmp::min(rank, last)]) / 1000.0
 }
 
 fn to_i64_key(key: usize, phase: &str) -> Result<i64> {
     i64::try_from(key).with_context(|| format!("{phase} key overflow: {key}"))
+}
+
+fn usize_to_f64(value: usize) -> f64 {
+    // Throughput math only needs a practical finite value; clamp if input exceeds
+    // exactly representable conversion path we allow under strict clippy settings.
+    match u32::try_from(value) {
+        Ok(v) => f64::from(v),
+        Err(_) => f64::from(u32::MAX),
+    }
+}
+
+fn u64_to_f64(value: u64) -> f64 {
+    // Latency reporting is best-effort display data; clamp instead of failing the run
+    // on impossible-to-display magnitudes.
+    match u32::try_from(value) {
+        Ok(v) => f64::from(v),
+        Err(_) => f64::from(u32::MAX),
+    }
 }
