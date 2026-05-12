@@ -20,6 +20,21 @@ pub enum Param {
 }
 
 #[derive(Copy, Clone)]
+pub enum TursoJournalMode {
+    Wal,
+    Mvcc,
+}
+
+impl TursoJournalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TursoJournalMode::Wal => "wal",
+            TursoJournalMode::Mvcc => "mvcc",
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
 pub struct BenchConfig {
     pub seed_rows: usize,
     pub operations: usize,
@@ -47,11 +62,12 @@ pub async fn setup_databases(
     sqlite_path: &str,
     mysql_url: &str,
     turso_path: &str,
+    turso_journal_mode: TursoJournalMode,
     concurrency: usize,
 ) -> Result<Databases> {
     let sqlite = sqlite::setup_sqlite(sqlite_path, concurrency).await?;
     let mysql = mysql::setup_mysql(mysql_url, concurrency).await?;
-    let turso = turso::setup_turso(turso_path).await?;
+    let turso = turso::setup_turso(turso_path, turso_journal_mode).await?;
     Ok(Databases { sqlite, mysql, turso })
 }
 
