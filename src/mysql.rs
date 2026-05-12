@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{MySql, Pool};
 
-use crate::{DbEngine, Param};
+use crate::db::{DbEngine, Param};
 
 pub async fn setup_mysql(url: &str, concurrency: usize) -> Result<DbEngine> {
     let connect_options: MySqlConnectOptions = url.parse().with_context(|| format!("invalid mysql url: {url}"))?;
@@ -19,15 +19,33 @@ pub async fn setup_mysql(url: &str, concurrency: usize) -> Result<DbEngine> {
     Ok(DbEngine::MySql(pool))
 }
 
+pub async fn prepare_schema(pool: &Pool<MySql>) -> Result<()> {
+    sqlx::query("DROP TABLE IF EXISTS benchmark_items").execute(pool).await.context("failed to drop mysql table")?;
+
+    sqlx::query(
+        "CREATE TABLE benchmark_items (
+            id BIGINT PRIMARY KEY AUTO_INCREMENT,
+            stable_key BIGINT NOT NULL UNIQUE,
+            payload TEXT NOT NULL,
+            counter BIGINT NOT NULL
+         ) ENGINE=InnoDB",
+    )
+    .execute(pool)
+    .await
+    .context("failed to create mysql table")?;
+
+    Ok(())
+}
+
 pub async fn execute(pool: &Pool<MySql>, sql: &str, params: &[Param]) -> Result<()> {
-    let mut q = sqlx::query(sql);
+    let mut query = sqlx::query(sql);
     for param in params {
-        q = match param {
-            Param::I64(v) => q.bind(*v),
-            Param::Str(v) => q.bind(v),
+        query = match param {
+            Param::I64(v) => query.bind(*v),
+            Param::Str(v) => query.bind(v),
         };
     }
-    q.execute(pool).await?;
+    query.execute(pool).await?;
     Ok(())
 }
 
