@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3"
+num_cpus = "1.16"
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "mysql", "sqlite"] }
+tokio = { version = "1.48", features = ["full"] }
 
 [lints.clippy]
 # broad groups (lower priority so individual lint overrides take effect)

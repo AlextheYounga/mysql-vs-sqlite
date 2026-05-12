@@ -40,3 +40,5 @@ __trash__
 *~
 *.swp
 *.swo
+*.db
+bench.*
