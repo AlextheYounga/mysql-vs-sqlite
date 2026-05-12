@@ -1,21 +1,17 @@
 use std::cmp;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use clap::Parser;
 use futures::future::join_all;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
-use sqlx::pool::PoolConnection;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{MySql, Pool, Sqlite};
-use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::time;
+use tokio::sync::Mutex;
 
-const SQLITE_INSERT_BATCH_MAX_ROWS: usize = 128;
-const SQLITE_INSERT_BATCH_MAX_BYTES: usize = 256 * 1024;
-const SQLITE_INSERT_BATCH_MAX_WAIT: Duration = Duration::from_millis(2);
+mod mysql;
+mod sqlite;
+
+use sqlite::SqliteInsertCoordinator;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
@@ -50,17 +46,6 @@ struct BenchResult {
     p95_ms: f64,
 }
 
-#[derive(Clone)]
-struct SqliteInsertCoordinator {
-    tx: mpsc::Sender<SqliteInsertRequest>,
-}
-
-struct SqliteInsertRequest {
-    stable_key: i64,
-    payload: String,
-    reply_tx: oneshot::Sender<Result<()>>,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -73,8 +58,8 @@ async fn main() -> Result<()> {
     println!("payload_bytes: {}", args.payload_bytes);
     println!();
 
-    let sqlite = setup_sqlite(&args.sqlite_path, concurrency).await?;
-    let mysql = setup_mysql(&args.mysql_url, concurrency).await?;
+    let sqlite = sqlite::setup_sqlite(&args.sqlite_path, concurrency).await?;
+    let mysql = mysql::setup_mysql(&args.mysql_url, concurrency).await?;
 
     prepare_schema(&sqlite).await?;
     prepare_schema(&mysql).await?;
@@ -108,50 +93,6 @@ fn print_results(results: &[BenchResult]) {
             item.p95_ms
         );
     }
-}
-
-async fn setup_sqlite(path: &str, concurrency: usize) -> Result<DbEngine> {
-    let connect_options = SqliteConnectOptions::new()
-        .filename(Path::new(path))
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(30));
-
-    let pool = SqlitePoolOptions::new()
-        .max_connections((concurrency + 4) as u32)
-        .acquire_timeout(Duration::from_secs(30))
-        .connect_with(connect_options)
-        .await
-        .with_context(|| format!("failed to connect sqlite at {path}"))?;
-
-    sqlx::query("PRAGMA mmap_size = 268435456;")
-        .execute(&pool)
-        .await
-        .context("failed to apply sqlite mmap_size pragma")?;
-    sqlx::query("PRAGMA temp_store = MEMORY;")
-        .execute(&pool)
-        .await
-        .context("failed to apply sqlite temp_store pragma")?;
-    sqlx::query("PRAGMA cache_size = -200000;")
-        .execute(&pool)
-        .await
-        .context("failed to apply sqlite cache_size pragma")?;
-
-    Ok(DbEngine::Sqlite(pool))
-}
-
-async fn setup_mysql(url: &str, concurrency: usize) -> Result<DbEngine> {
-    let connect_options: MySqlConnectOptions = url.parse().with_context(|| format!("invalid mysql url: {url}"))?;
-
-    let pool = MySqlPoolOptions::new()
-        .max_connections((concurrency + 16) as u32)
-        .acquire_timeout(Duration::from_secs(30))
-        .connect_with(connect_options)
-        .await
-        .with_context(|| format!("failed to connect mysql at {url}"))?;
-
-    Ok(DbEngine::MySql(pool))
 }
 
 async fn prepare_schema(engine: &DbEngine) -> Result<()> {
@@ -378,129 +319,10 @@ fn percentile_ms(sorted_latencies_us: &[u64], p: f64) -> f64 {
     sorted_latencies_us[cmp::min(rank, last)] as f64 / 1000.0
 }
 
-impl SqliteInsertCoordinator {
-    async fn new(pool: Pool<Sqlite>, queue_capacity: usize) -> Result<Self> {
-        let connection = pool.acquire().await.context("failed to acquire sqlite write connection")?;
-        let (tx, rx) = mpsc::channel(cmp::max(queue_capacity, SQLITE_INSERT_BATCH_MAX_ROWS));
-
-        tokio::spawn(async move {
-            run_sqlite_insert_writer(connection, rx).await;
-        });
-
-        Ok(Self { tx })
-    }
-
-    async fn insert(&self, stable_key: i64, payload: String) -> Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(SqliteInsertRequest { stable_key, payload, reply_tx })
-            .await
-            .context("sqlite insert queue closed")?;
-
-        reply_rx.await.context("sqlite insert response dropped")?
-    }
-}
-
-async fn run_sqlite_insert_writer(mut connection: PoolConnection<Sqlite>, mut rx: mpsc::Receiver<SqliteInsertRequest>) {
-    while let Some(first) = rx.recv().await {
-        let mut batch = Vec::with_capacity(SQLITE_INSERT_BATCH_MAX_ROWS);
-        let mut batch_bytes = 0;
-        let mut channel_closed = false;
-
-        batch_bytes += first.payload.len();
-        batch.push(first);
-
-        let deadline = Instant::now() + SQLITE_INSERT_BATCH_MAX_WAIT;
-        while batch.len() < SQLITE_INSERT_BATCH_MAX_ROWS && batch_bytes < SQLITE_INSERT_BATCH_MAX_BYTES {
-            match rx.try_recv() {
-                Ok(request) => {
-                    batch_bytes += request.payload.len();
-                    batch.push(request);
-                }
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-
-                    match time::timeout(deadline - now, rx.recv()).await {
-                        Ok(Some(request)) => {
-                            batch_bytes += request.payload.len();
-                            batch.push(request);
-                        }
-                        Ok(None) => {
-                            channel_closed = true;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    channel_closed = true;
-                    break;
-                }
-            }
-        }
-
-        execute_sqlite_insert_batch(&mut connection, batch).await;
-        if channel_closed {
-            break;
-        }
-    }
-}
-
-async fn execute_sqlite_insert_batch(connection: &mut PoolConnection<Sqlite>, batch: Vec<SqliteInsertRequest>) {
-    let insert_result = async {
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut **connection)
-            .await
-            .context("failed to begin sqlite insert batch")?;
-
-        for request in &batch {
-            sqlx::query("INSERT INTO benchmark_items (stable_key, payload, counter) VALUES (?, ?, 0)")
-                .bind(request.stable_key)
-                .bind(&request.payload)
-                .execute(&mut **connection)
-                .await
-                .with_context(|| format!("failed to insert stable_key {}", request.stable_key))?;
-        }
-
-        sqlx::query("COMMIT").execute(&mut **connection).await.context("failed to commit sqlite insert batch")?;
-
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-
-    if let Err(error) = &insert_result {
-        let _ = sqlx::query("ROLLBACK").execute(&mut **connection).await;
-        let error_message = format!("sqlite insert batch failed: {error:#}");
-        for request in batch {
-            let _ = request.reply_tx.send(Err(anyhow!(error_message.clone())));
-        }
-        return;
-    }
-
-    for request in batch {
-        let _ = request.reply_tx.send(Ok(()));
-    }
-}
-
 async fn fetch_counter(engine: &DbEngine, stable_key: i64) -> Result<i64> {
     match engine {
-        DbEngine::MySql(pool) => {
-            let row = sqlx::query_scalar::<_, i64>("SELECT counter FROM benchmark_items WHERE stable_key = ?")
-                .bind(stable_key)
-                .fetch_one(pool)
-                .await?;
-            Ok(row)
-        }
-        DbEngine::Sqlite(pool) => {
-            let row = sqlx::query_scalar::<_, i64>("SELECT counter FROM benchmark_items WHERE stable_key = ?")
-                .bind(stable_key)
-                .fetch_one(pool)
-                .await?;
-            Ok(row)
-        }
+        DbEngine::MySql(pool) => mysql::fetch_counter(pool, stable_key).await,
+        DbEngine::Sqlite(pool) => sqlite::fetch_counter(pool, stable_key).await,
     }
 }
 
@@ -512,27 +334,7 @@ enum Param {
 
 async fn execute(engine: &DbEngine, mysql_sql: &str, sqlite_sql: &str, params: &[Param]) -> Result<()> {
     match engine {
-        DbEngine::MySql(pool) => {
-            let mut q = sqlx::query(mysql_sql);
-            for param in params {
-                q = match param {
-                    Param::I64(v) => q.bind(*v),
-                    Param::Str(v) => q.bind(v),
-                };
-            }
-            q.execute(pool).await?;
-            Ok(())
-        }
-        DbEngine::Sqlite(pool) => {
-            let mut q = sqlx::query(sqlite_sql);
-            for param in params {
-                q = match param {
-                    Param::I64(v) => q.bind(*v),
-                    Param::Str(v) => q.bind(v),
-                };
-            }
-            q.execute(pool).await?;
-            Ok(())
-        }
+        DbEngine::MySql(pool) => mysql::execute(pool, mysql_sql, params).await,
+        DbEngine::Sqlite(pool) => sqlite::execute(pool, sqlite_sql, params).await,
     }
 }
