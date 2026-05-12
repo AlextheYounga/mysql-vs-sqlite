@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 mod db;
 mod mysql;
 mod sqlite;
+mod turso;
 
 use db::{BenchConfig, BenchResult, DbEngine, Param};
 use sqlite::SqliteInsertCoordinator;
@@ -22,6 +23,8 @@ struct Args {
     mysql_url: String,
     #[arg(long, default_value = "./bench.sqlite")]
     sqlite_path: String,
+    #[arg(long, default_value = "./bench.turso")]
+    turso_path: String,
     #[arg(long, default_value_t = 200_000)]
     seed_rows: usize,
     #[arg(long, default_value_t = 300_000)]
@@ -44,23 +47,29 @@ async fn main() -> Result<()> {
     println!("payload_bytes: {}", config.payload_bytes);
     println!();
 
-    let databases = db::setup_databases(&args.sqlite_path, &args.mysql_url, config.concurrency).await?;
+    let databases =
+        db::setup_databases(&args.sqlite_path, &args.mysql_url, &args.turso_path, config.concurrency).await?;
     let sqlite = databases.sqlite;
     let mysql = databases.mysql;
+    let turso = databases.turso;
 
     sqlite.prepare_schema().await?;
     mysql.prepare_schema().await?;
+    turso.prepare_schema().await?;
 
     seed_data(&sqlite, config).await?;
     seed_data(&mysql, config).await?;
+    seed_data(&turso, config).await?;
 
     let sqlite_results = run_suite("sqlite", &sqlite, config).await?;
 
     let mysql_results = run_suite("mysql", &mysql, config).await?;
+    let turso_results = run_suite("turso", &turso, config).await?;
 
     println!("\n== Results ==");
     print_results(&sqlite_results);
     print_results(&mysql_results);
+    print_results(&turso_results);
 
     Ok(())
 }
@@ -131,7 +140,7 @@ async fn run_suite(db_name: &'static str, engine: &DbEngine, config: BenchConfig
     let mut results = Vec::new();
     let sqlite_insert_coordinator = match engine {
         DbEngine::Sqlite(pool) => Some(SqliteInsertCoordinator::new(pool.clone(), config.operations).await?),
-        DbEngine::MySql(_) => None,
+        DbEngine::MySql(_) | DbEngine::Turso(_) => None,
     };
 
     results.push(run_insert_phase(db_name, engine, config, sqlite_insert_coordinator.clone()).await?);
