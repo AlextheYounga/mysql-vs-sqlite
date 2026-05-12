@@ -4,21 +4,21 @@ use anyhow::{Context, Result};
 use tokio::time::sleep;
 use turso::{params_from_iter, Builder, Database, Value};
 
-use crate::db::{DbEngine, Param, TursoJournalMode};
+use crate::db::{DbEngine, Param};
 
 const BUSY_TIMEOUT_SECS: u64 = 30;
 const MAX_WRITE_RETRIES: usize = 8;
 
-pub async fn setup_turso(path: &str, mode: TursoJournalMode) -> Result<DbEngine> {
+pub async fn setup_turso(path: &str) -> Result<DbEngine> {
     let db =
         Builder::new_local(path).build().await.with_context(|| format!("failed to open turso database at {path}"))?;
 
     let conn = db.connect().context("failed to open turso connection")?;
     conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS)).context("failed to set turso busy timeout")?;
 
-    conn.execute(&format!("PRAGMA journal_mode = {}", mode.as_str()), ())
-        .await
-        .with_context(|| format!("failed to set turso journal_mode to {}", mode.as_str()))?;
+    let mut rows =
+        conn.query("PRAGMA journal_mode = mvcc", ()).await.context("failed to set turso journal_mode to mvcc")?;
+    let _ = rows.next().await.context("failed while reading turso journal_mode pragma result")?;
 
     Ok(DbEngine::Turso(db))
 }

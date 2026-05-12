@@ -14,7 +14,7 @@ mod mysql;
 mod sqlite;
 mod turso;
 
-use db::{BenchConfig, BenchResult, DbEngine, Param, TursoJournalMode};
+use db::{BenchConfig, BenchResult, DbEngine, Param};
 use sqlite::SqliteInsertCoordinator;
 
 #[derive(Parser, Debug)]
@@ -26,8 +26,6 @@ struct Args {
     sqlite_path: String,
     #[arg(long, default_value = "./bench.turso")]
     turso_path: String,
-    #[arg(long, default_value = "wal")]
-    turso_journal_mode: String,
     #[arg(long, default_value_t = 200_000)]
     seed_rows: usize,
     #[arg(long, default_value_t = 300_000)]
@@ -42,7 +40,6 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let config = build_bench_config(&args);
-    let turso_journal_mode = parse_turso_journal_mode(&args.turso_journal_mode)?;
 
     reset_local_db_files(&args.sqlite_path, &args.turso_path).await?;
 
@@ -51,17 +48,10 @@ async fn main() -> Result<()> {
     println!("operations: {}", config.operations);
     println!("concurrency: {}", config.concurrency);
     println!("payload_bytes: {}", config.payload_bytes);
-    println!("turso_journal_mode: {}", turso_journal_mode.as_str());
     println!();
 
-    let databases = db::setup_databases(
-        &args.sqlite_path,
-        &args.mysql_url,
-        &args.turso_path,
-        turso_journal_mode,
-        config.concurrency,
-    )
-    .await?;
+    let databases =
+        db::setup_databases(&args.sqlite_path, &args.mysql_url, &args.turso_path, config.concurrency).await?;
     let sqlite = databases.sqlite;
     let mysql = databases.mysql;
     let turso = databases.turso;
@@ -124,14 +114,6 @@ fn build_bench_config(args: &Args) -> BenchConfig {
         operations: args.operations,
         payload_bytes: args.payload_bytes,
         concurrency,
-    }
-}
-
-fn parse_turso_journal_mode(value: &str) -> Result<TursoJournalMode> {
-    match value.to_ascii_lowercase().as_str() {
-        "wal" => Ok(TursoJournalMode::Wal),
-        "mvcc" => Ok(TursoJournalMode::Mvcc),
-        other => anyhow::bail!("unsupported turso journal mode '{other}', expected 'wal' or 'mvcc'"),
     }
 }
 
